@@ -33,6 +33,10 @@ import random
 import sys
 import uuid
 
+for _stream in (sys.stdout, sys.stderr):
+    if hasattr(_stream, "reconfigure"):
+        _stream.reconfigure(encoding="utf-8", errors="replace")
+
 # ---------------------------------------------------------------------------
 # 常量：模型名 / 失败错误码（均为真实会出现的形式）
 # ---------------------------------------------------------------------------

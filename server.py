@@ -352,6 +352,9 @@ def build_response():
 
 
 def main():
+    for _stream in (sys.stdout, sys.stderr):
+        if hasattr(_stream, "reconfigure"):
+            _stream.reconfigure(encoding="utf-8", errors="replace")
     ap = argparse.ArgumentParser(description="Kimi Code token usage local bridge")
     ap.add_argument("--port", type=int, default=8787)
     ap.add_argument("--dir", default=state.SESSION_ROOT, help="sessions 根目录")
