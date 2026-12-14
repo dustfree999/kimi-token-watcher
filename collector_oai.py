@@ -182,8 +182,9 @@ def scan_once():
     if first_seen or gone or new_marks != marks:
         with LOCK:
             STATE["ext_state"]["oai_files"] = dict(new_marks)
+            state.DIRTY = True
         if first_seen:
-            state.save_state()  # 固化首扫水位，防止重启后整目录重放
+            state.save_state(force=True)  # 固化首扫水位，防止重启后整目录重放
 
 
 def backfill_recent(cutoff_ms):
@@ -222,16 +223,10 @@ def backfill_recent(cutoff_ms):
 
 
 def collector_loop():
-    i = 0
+    """后台采集循环：只负责增量采集并置脏标记，周期性落库统一由主采集循环执行。"""
     while True:
         try:
             scan_once()
         except Exception as e:
             state.add_error(f"[oai] scan failed: {type(e).__name__}: {e}")
-        i += 1
-        if i % 15 == 0:
-            try:
-                state.save_state()
-            except Exception:
-                pass
         time.sleep(POLL_INTERVAL)

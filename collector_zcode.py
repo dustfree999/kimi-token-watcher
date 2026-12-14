@@ -65,8 +65,8 @@ def _fix_title(raw):
     return t[:80]
 
 
-def _fetch(db_path):
-    """Read new model_usage rows (rowid watermark) plus the session table."""
+def _fetch(db_path, include_sessions=True):
+    """Read new model_usage rows (rowid watermark) plus optional session table."""
     con = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
     try:
         with LOCK:
@@ -91,22 +91,24 @@ def _fetch(db_path):
             (watermark,),
         ).fetchall()
         sessions = []
-        try:
-            sessions = con.execute(
-                "SELECT id, title, directory, time_created FROM session"
-            ).fetchall()
-        except sqlite3.Error:
-            pass
+        if include_sessions or rows:
+            try:
+                sessions = con.execute(
+                    "SELECT id, title, directory, time_created FROM session"
+                ).fetchall()
+            except sqlite3.Error:
+                pass
         return watermark, rows, sessions
     finally:
         con.close()
 
 
-def scan_once():
+def scan_once(refresh_sessions=True):
     if not os.path.exists(DB_PATH):
         return
     try:
-        last_rowid, rows, sessions = _fetch(DB_PATH)
+        last_rowid, rows, sessions = _fetch(
+            DB_PATH, include_sessions=refresh_sessions or not _title_cache)
     except sqlite3.Error as e:
         state.add_error(f"[zcode] db read failed: {e}")
         return
@@ -177,9 +179,10 @@ def scan_once():
 
     # refresh titles + watermark
     with LOCK:
+        meta_changed = False
         for sid, title, directory, created in sessions:
             key = f"zcode:{sid}"
-            _title_cache[key] = {
+            entry = {
                 "title": _fix_title(title) or os.path.basename(directory or "") or key,
                 "cwd": directory or "",
                 "is_custom": False,
@@ -187,11 +190,21 @@ def scan_once():
                 "created_at": created or 0,
                 "forked_from": "",
             }
-        STATE["session_meta"].update(_title_cache)
-        STATE["ext_state"]["zcode_last_rowid"] = max_rowid
+            if _title_cache.get(key) != entry:
+                _title_cache[key] = entry
+                meta_changed = True
+            if STATE["session_meta"].get(key) != entry:
+                STATE["session_meta"][key] = entry
+                meta_changed = True
+        prev_rowid = STATE["ext_state"].get("zcode_last_rowid", 0)
+        if max_rowid != prev_rowid:
+            STATE["ext_state"]["zcode_last_rowid"] = max_rowid
+            state.DIRTY = True
+        elif meta_changed:
+            state.DIRTY = True
 
     if first_batch and applied:
-        state.save_state()
+        state.save_state(force=True)
 
 
 def backfill_recent(cutoff_ms):
@@ -248,16 +261,12 @@ def backfill_recent(cutoff_ms):
 
 
 def collector_loop():
+    """后台采集循环：只负责增量采集并置脏标记，周期性落库统一由主采集循环执行。"""
     i = 0
     while True:
         try:
-            scan_once()
+            scan_once(refresh_sessions=(i % 15 == 0))
         except Exception as e:
             state.add_error(f"[zcode] scan failed: {type(e).__name__}: {e}")
         i += 1
-        if i % 15 == 0:
-            try:
-                state.save_state()
-            except Exception:
-                pass
         time.sleep(state.POLL_INTERVAL)

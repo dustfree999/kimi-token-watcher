@@ -45,7 +45,7 @@ Kimi Code Token 监控的持久化存储。本文档说明数据库结构、数�
 - `last_model`：各 wire 最近一次 `llm.request` 的模型名（`turn.ended` 失败回合归属用）
 - `fails`：失败回合明细缓冲（最多 1000 条，含 time/date/hour/model/session/scope/err_code/err_msg），供模型详情等页面回溯历史失败
 - `recent_seq`：实时事件流下一个可用 eventId
-- `scan_errors`：最近采集告警（最多 10 条）
+- `scan_errors`：最近采集告警（最多 10 条；条目一律带 `[YYYY-MM-DD HH:MM] ` 时间戳，超 24h 自动过期、无时间戳的旧格式条目视为过期，见 `state.add_error` / `active_errors`）
 - `ext_state`：外部源水位（`zcode_last_rowid`、`dsh_files`）
 - `turn_backfill_done` / `recent_backfill_done` / `ext_text_backfill_done`：一次性回补 / 回填完成标记（见下）
 
@@ -138,8 +138,9 @@ Kimi Code Token 监控的持久化存储。本文档说明数据库结构、数�
         ▲
         │  collector_zcode：~/.zcode 的 model_usage 表按 rowid 增量
         │    （表重建导致 rowid 回落后自动重置水位全量回放，指纹幂等不重复计数）
-        │  collector_dsh：~/.dsh/sessions 的 *.jsonl.zstd 按 mtime/size 重扫
-        │    （文件首次出现视为历史回放，不推实时事件流）
+        │  collector_dsh：~/.dsh/sessions 的 session*.jsonl.zstd 按 mtime/size 重扫
+        │    （文件名宽松匹配，兼容旧版 session.jsonl.zstd 与 v4 的 session.v4.jsonl.zstd；
+        │     文件首次出现视为历史回放，不推实时事件流）
         │  （外部源只写 days[date].by_source.<source> + recent，顶层不变）
         │  save_state：每 30 秒 / Ctrl+C 时，单事务全量同步
         ▼
@@ -157,8 +158,8 @@ Kimi Code Token 监控的持久化存储。本文档说明数据库结构、数�
 | `days` | 最多 90 天，超出自动裁剪 |
 | `recent` | 最多 10000 条，超出丢弃最旧 |
 | `fails`（meta 键） | 最多 1000 条，超出丢弃最旧 |
-| `seen_*` | kimi 指纹保留 30 天；外部源指纹按来源分桶各保留最近 5000 条；任一集合超 2 万条即触发裁剪 |
-| `scan_errors` | 最多 10 条 |
+| `seen_*` | kimi 指纹保留 30 天；外部源指纹按来源分桶各保留最近 50000 条（必须大于外部源表最大行数，否则 zcode 水位回退整表重放时会重复计数，见 `state.py` EXT_FP_KEEP 注释）；任一集合超 2 万条即触发裁剪 |
+| `scan_errors` | 最多 10 条；单条超 24h 自动过期（`add_error`/`active_errors` 过滤），同内容只留最新一条 |
 
 ## 6. 常用查询示例（命令行）
 

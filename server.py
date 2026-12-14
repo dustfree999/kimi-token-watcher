@@ -28,11 +28,12 @@ import argparse
 import datetime
 import json
 import os
-import socket
+import subprocess
 import sys
 import threading
 import time
 import urllib.parse
+import webbrowser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import state
@@ -42,18 +43,42 @@ import collector_oai
 import collector_zcode
 
 
+def open_local_dir(target):
+    """按操作系统打开本机目录（Windows / macOS / Linux）。"""
+    if os.name == "nt":
+        os.startfile(target)  # noqa: S606 本地工具按设计提供
+    elif sys.platform == "darwin":
+        subprocess.Popen(["open", target])
+    else:
+        subprocess.Popen(["xdg-open", target])
+
+
 class Handler(BaseHTTPRequestHandler):
     def log_message(self, fmt, *args):  # 静默访问日志（保持终端干净）
         pass
 
-    def _send_json(self, obj):
+    def _send_json(self, obj, status=200):
         body = json.dumps(obj, ensure_ascii=False).encode("utf-8")
-        self.send_response(200)
+        self.send_response(status)
         self.send_header("Content-Type", "application/json; charset=utf-8")
         self.send_header("Content-Length", str(len(body)))
         self.send_header("Cache-Control", "no-store")
         self.end_headers()
         self.wfile.write(body)
+
+    def _is_trusted_local_post(self):
+        """校验本地同源 POST（防跨站网页借简单请求触发本机弹窗）。"""
+        if self.headers.get("X-Kimi-Watcher") != "1":
+            return False
+        port = self.server.server_port
+        allowed_hosts = {f"127.0.0.1:{port}", f"localhost:{port}"}
+        host = (self.headers.get("Host") or "").strip().lower()
+        if host and host not in allowed_hosts:
+            return False
+        origin = (self.headers.get("Origin") or "").strip().lower()
+        if origin and origin not in {f"http://{h}" for h in allowed_hosts}:
+            return False
+        return True
 
     def _send_file(self, name, ctype):
         base = os.path.dirname(os.path.abspath(__file__))
@@ -85,7 +110,7 @@ class Handler(BaseHTTPRequestHandler):
         elif path.startswith("/api/usage"):
             self._send_json(build_response())
         elif path == "/api/open":
-            self._open_dir()
+            self._send_json({"ok": False, "error": "method not allowed"}, status=405)
         elif path == "/" or path == "/index.html":
             self._send_file("index.html", "text/html; charset=utf-8")
         elif path.startswith("/js/") and path.endswith(".js"):
@@ -97,9 +122,12 @@ class Handler(BaseHTTPRequestHandler):
             self.end_headers()
 
     def _open_dir(self):
-        """用系统资源管理器打开数据源目录（仅本机使用）。
-        ?source=kimi|zcode|dsh：跟随前端来源筛选打开对应目录；
+        """用系统资源管理器打开数据源目录（仅本机同源 POST 使用）。
+        ?source=kimi|zcode|dsh|oaicopilot：跟随前端来源筛选打开对应目录；
         zcode 的数据源是 SQLite 文件，打开其所在文件夹。"""
+        if not self._is_trusted_local_post():
+            self._send_json({"ok": False, "error": "forbidden"}, status=403)
+            return
         qs = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query)
         source = (qs.get("source") or ["kimi"])[0]
         if source == "zcode":
@@ -113,17 +141,18 @@ class Handler(BaseHTTPRequestHandler):
         if not os.path.isdir(target):
             target = state.SESSION_ROOT  # 目标不存在时回退 kimi 主目录
         try:
-            if os.name == "nt":
-                os.startfile(target)  # noqa: S606 本地工具按设计提供
-            else:
-                import subprocess
-                subprocess.Popen(["xdg-open", target])
+            open_local_dir(target)
             self._send_json({"ok": True})
         except Exception as e:  # noqa: BLE001
             self._send_json({"ok": False, "error": str(e)})
 
     def do_POST(self):
-        self.do_GET()
+        path = self.path.split("?", 1)[0]
+        if path == "/api/open":
+            self._open_dir()
+        else:
+            self.send_response(405)
+            self.end_headers()
 
 
 def build_events(raw_path):
@@ -202,7 +231,11 @@ def build_response():
         today = now.strftime("%Y-%m-%d")
         days = json.loads(json.dumps(state.STATE["days"]))  # 深拷贝快照
         last_scan = state.STATE["last_scan_time"]
-        errors = list(state.STATE["scan_errors"])
+        # 读取层兜底过滤过期告警（state.active_errors 会因 LOCK 不可重入而死锁，
+        # 故持锁时内联同样的过期判定；新告警长时间不来也能把旧告警刷出界面）
+        now_ts = time.time()
+        errors = [e for e in state.STATE["scan_errors"]
+                  if not state._is_error_stale(e, now_ts)]
         tracked = dict(state.STATE["tracked_files"])
         recent = sorted(
             (dict(r) for r in state.STATE["recent"]),
@@ -325,6 +358,7 @@ def main():
     ap.add_argument("--zcode-db", default=None, help="ZCode SQLite 路径(默认 ~/.zcode/cli/db/db.sqlite)")
     ap.add_argument("--dsh-dir", default=None, help="DSH sessions 目录(默认 ~/.dsh/sessions)")
     ap.add_argument("--oai-dir", default=None, help="oaicopilot 日志目录(默认 ~/.copilot/oaicopilot/logs)")
+    ap.add_argument("--open", action="store_true", help="服务就绪后自动在默认浏览器打开仪表盘")
     args = ap.parse_args()
     # 就地更新共享状态（同一对象），供 collector 扫描与 build_response 读取同一目录
     state.SESSION_ROOT = os.path.abspath(args.dir)
@@ -335,14 +369,13 @@ def main():
     if args.oai_dir:
         collector_oai.OAI_LOG_DIR = os.path.abspath(args.oai_dir)
 
-    # 端口冲突防护：已有实例在跑时直接退出，避免新旧两个进程同时写数据文件（现为 data.db）
-    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
-        try:
-            probe.bind(("127.0.0.1", args.port))
-        except OSError:
-            print(f"[kimi-token-watcher] 端口 {args.port} 已被占用，监控服务似乎已在运行。")
-            print("[kimi-token-watcher] 如需重启：先停止旧进程（任务面板 / 任务管理器），再重新运行。")
-            sys.exit(1)
+    # 直接绑定监听端口（消除先探测再绑定的竞态），端口冲突时立即退出避免双进程写库
+    try:
+        httpd = ThreadingHTTPServer(("127.0.0.1", args.port), Handler)
+    except OSError:
+        print(f"[kimi-token-watcher] 端口 {args.port} 已被占用，监控服务似乎已在运行。")
+        print("[kimi-token-watcher] 如需重启：先停止旧进程（任务面板 / 任务管理器），再重新运行。")
+        sys.exit(1)
 
     print(f"[kimi-token-watcher] 数据根: {state.SESSION_ROOT}")
     print(f"[kimi-token-watcher] 启动采集线程 ...")
@@ -357,12 +390,16 @@ def main():
     # 一次性事件流历史回补 + 外部源文本回填（后台线程：30 天窗口的 wire 有
     # ~300MB，解析需数十秒，不阻塞 HTTP 启动；完成后前端下一次轮询即可见历史）
     threading.Thread(target=backfill_all, daemon=True).start()
-    print(f"[kimi-token-watcher] 打开 http://127.0.0.1:{args.port}")
+    url = f"http://127.0.0.1:{args.port}"
+    print(f"[kimi-token-watcher] 打开 {url}")
     print(f"[kimi-token-watcher] 纯本地服务，Ctrl+C 退出")
+    if args.open:
+        threading.Timer(0.2, webbrowser.open, args=(url,)).start()
     try:
-        ThreadingHTTPServer(("127.0.0.1", args.port), Handler).serve_forever()
+        httpd.serve_forever()
     except KeyboardInterrupt:
         print("\n[kimi-token-watcher] 退出，保存状态 ...")
+        httpd.server_close()
         shutdown_save()
 
 

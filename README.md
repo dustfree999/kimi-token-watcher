@@ -9,6 +9,7 @@ Kimi Code CLI 的本地 Token 用量监控面板。Python 后台扫描 `~/.kimi-
 ## 功能特性
 
 - **7 个页面**：概览、实时事件、模型分析、会话分析、历史统计、费用分析、设置
+- **采集告警横幅可关闭**：采集异常时页面顶部显示告警横幅，点 × 关闭（同一批告警不再重现，新告警仍会弹出）；告警一律带时间戳，超 24 小时自动过期清除，不会滞留为无法关闭的常驻横幅
 - **实时事件流**：每 2 秒自动刷新，事件行可展开查看输入/输出文本，支持主/子智能体与模型筛选、分页
 - **多维度统计**：按模型、按会话、按主智能体（main）/ 子智能体（agent-*）三个维度聚合
 - **失败调用统计**：统计 `turn.ended` 失败回合（含错误码与错误信息），模型详情页可回溯历史失败记录
@@ -109,6 +110,7 @@ python server.py --dir demo_sessions
 | `--zcode-db` | ZCode 用量 SQLite 路径 | `~/.zcode/cli/db/db.sqlite` |
 | `--dsh-dir` | DSH sessions 根目录 | `~/.dsh/sessions` |
 | `--oai-dir` | Copilot(OAI) 插件日志目录 | `~/.copilot/oaicopilot/logs` |
+| `--open` | 服务绑定端口就绪后自动打开默认浏览器 | 关闭（`启动.bat` 已默认启用） |
 
 > 外部源自动探测默认路径，无需配置即可用；手动指定适用于路径不同的安装。
 
@@ -119,7 +121,7 @@ python server.py --dir demo_sessions
 | `GET /` | 返回仪表盘页面 `index.html` |
 | `GET /api/usage` | 聚合 JSON（days / week / month / recent(最新200条) / fails / rates / prices 等） |
 | `GET /api/events` | 事件流服务端分页：`?from&to&source&scope(all/main/sub/failed)&model&page&size`，返回 `{total, page, size, items, models}` |
-| `GET /api/open` | 用系统资源管理器打开数据源目录 |
+| `POST /api/open` | 用系统文件管理器打开数据源目录（支持 Windows / macOS / Linux，仅允许本机同源请求） |
 | `GET /js/*`、`GET /css/*` | 静态资源 |
 
 ## 常见问题
@@ -175,6 +177,14 @@ kimi-token-watcher/
 [MIT](LICENSE) © 白泽
 
 ## 更新日志
+
+### v1.2.1
+
+- **存储与并发稳定性**：持久化改为脏标记按需落库，且由主采集循环统一每 30 秒写盘（移除 3 个外部源采集线程的重复全量落库），空闲期 0 磁盘写入；补齐 `session_meta` 与 `last_text` 并发锁保护，保留外部源会话标题不被覆盖
+- **DSH v4 与重放防护**：支持 `session.v4.jsonl.zstd` 命名并修复标题乱码解码 bug；外部源去重指纹保留上限 `EXT_FP_KEEP` 提升至 `50000`，避免 ZCode 表清理重放导致重复计数
+- **采集告警生命周期**：告警统一加时间戳、24 小时自动过期清除，前端横幅支持点击关闭且重启不复活
+- **跨平台与安全体验**：`POST /api/open` 支持 macOS（`open`）并增加同源与请求头校验；新增 `server.py --open`，`启动.bat` 改为端口就绪后再自动打开浏览器；`.gitignore` 补充忽略本地数据库备份文件
+- **回归测试**：新增 `tests/verify_stability.py`、`tests/verify_error_lifecycle.py`、`tests/verify_zcode_replay.py`
 
 ### v1.2.0
 

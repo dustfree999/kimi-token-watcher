@@ -1360,7 +1360,11 @@ window.Views = (function () {
     if (od2) {
       od2.addEventListener("click", async () => {
         try {
-          await fetch("/api/open?source=" + encodeURIComponent(sourceFilter), { cache: "no-store" });
+          await fetch("/api/open?source=" + encodeURIComponent(sourceFilter), {
+            method: "POST",
+            headers: { "X-Kimi-Watcher": "1" },
+            cache: "no-store",
+          });
         } catch (er) { /* 静默 */ }
       });
     }

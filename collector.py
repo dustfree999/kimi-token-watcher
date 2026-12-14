@@ -151,6 +151,7 @@ def scan_once():
         for p in known:
             if p not in wires:
                 state.STATE["tracked_files"].pop(p, None)
+                state.DIRTY = True
     for path in wires:
         try:
             with state.LOCK:
@@ -172,7 +173,10 @@ def scan_once():
             new_offset = offset + nl + 1  # 字节偏移，指向最后完整行之后
             with state.LOCK:
                 state.STATE["tracked_files"][path] = new_offset
+                state.DIRTY = True
+                slot = dict(state.STATE["last_text"].get(path) or {"input": "", "output": ""})
             text = full.decode("utf-8", errors="replace")
+            slot_dirty = False
             for ln in text.split("\n"):
                 ln = ln.strip()
                 if not ln:
@@ -185,9 +189,9 @@ def scan_once():
                     continue
                 etype = obj.get("type")
                 # 跟踪最近的输入/输出文本，供事件流点击查看（按 turn 重置）
-                slot = state.STATE["last_text"].setdefault(path, {"input": "", "output": ""})
                 if etype in ("turn.prompt", "context.append_message", "context.append_loop_event"):
                     _track_text(slot, etype, obj)
+                    slot_dirty = True
                 if etype == "usage.record":
                     obj["session_id"] = session_id_of(path)
                     obj["scope"] = scope_of(path)
@@ -208,6 +212,7 @@ def scan_once():
                     with state.LOCK:
                         state.STATE["last_model"][path] = (
                             obj.get("modelAlias") or obj.get("model") or "(unknown)")
+                        state.DIRTY = True
                     try:
                         apply_request(obj)
                     except Exception as e:
@@ -221,11 +226,27 @@ def scan_once():
                         apply_turn_end(obj)
                     except Exception as e:
                         state.add_error(f"{os.path.basename(path)}: turn_end: {e}")
+            if slot_dirty:
+                with state.LOCK:
+                    state.STATE["last_text"][path] = slot
+                    state.DIRTY = True
         except FileNotFoundError:
             with state.LOCK:
-                state.STATE["tracked_files"].pop(path, None)
+                if state.STATE["tracked_files"].pop(path, None) is not None:
+                    state.DIRTY = True
         except Exception as e:
             state.add_error(f"{os.path.basename(path)}: {e}")
+
+
+def _refresh_kimi_session_meta():
+    """刷新 kimi 会话标题映射，保留外部源（key 含 ':' 如 zcode:/dsh:）的元数据。"""
+    kimi_meta = collect_session_meta(state.SESSION_ROOT)
+    with state.LOCK:
+        merged = {k: v for k, v in state.STATE["session_meta"].items() if ":" in k}
+        merged.update(kimi_meta)
+        if merged != state.STATE["session_meta"]:
+            state.STATE["session_meta"] = merged
+            state.DIRTY = True
 
 
 def collector_loop():
@@ -235,25 +256,28 @@ def collector_loop():
         try:
             # 文件被截断/重建（偏移重置为 0）后立即存档，避免重启后重复计数
             if state.TRUNCATED_FLAG:
-                state.save_state()
+                state.save_state(force=True)
                 state.TRUNCATED_FLAG = False
             scan_once()
             save_counter += 1
-            # 每 30 秒持久化一次偏移，避免重启重复计数
+            # 统一由主采集循环每 30 秒按脏标记落库（外部源采集线程不再各自全表重写）
             if save_counter >= 15:
-                state.save_state()
+                state.save_state(force=False)
                 save_counter = 0
             # 每 30 秒刷新一次会话标题映射（state.json 变化不频繁）
             meta_counter += 1
             if meta_counter >= 15:
                 try:
-                    state.STATE["session_meta"] = collect_session_meta(state.SESSION_ROOT)
+                    _refresh_kimi_session_meta()
                 except Exception as e:
                     state.add_error(f"meta: {e}")
                 # 只保留最近 90 天的 day 槽，控制 data.db 长期增长
                 cutoff = (datetime.datetime.now() - datetime.timedelta(days=90)).strftime("%Y-%m-%d")
                 with state.LOCK:
-                    state.STATE["days"] = {d: s for d, s in state.STATE["days"].items() if d >= cutoff}
+                    kept = {d: s for d, s in state.STATE["days"].items() if d >= cutoff}
+                    if len(kept) != len(state.STATE["days"]):
+                        state.STATE["days"] = kept
+                        state.DIRTY = True
                 # 同时按大小触发一次 SEEN 清理（容量达到阈值才真正执行）
                 state.prune_seen()
                 meta_counter = 0
@@ -393,13 +417,11 @@ def boot_replay():
         warmup_text()
         scan_once()
     except Exception as e:
-        with state.LOCK:
-            state.STATE["scan_errors"] = [str(e)]
+        state.add_error(f"boot: {e}")
     try:
-        state.STATE["session_meta"] = collect_session_meta(state.SESSION_ROOT)
+        _refresh_kimi_session_meta()
     except Exception as e:
-        with state.LOCK:
-            state.STATE["scan_errors"] = [str(e)]
+        state.add_error(f"meta: {e}")
 
 
 def _recent_usage_entry(ts, model, session, scope, source, other, cached, out):

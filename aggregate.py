@@ -14,6 +14,7 @@ Kimi Code Token 实时监控 —— 聚合槽位与记录累加
 import datetime
 import time
 
+import state
 from state import (LOCK, STATE, RECENT_LIMIT, FAILS_LIMIT,
                    SEEN_USAGE, SEEN_USAGE_G, SEEN_REQ, SEEN_REQ_G,
                    SEEN_TURN, SEEN_TURN_G,
@@ -217,6 +218,7 @@ def apply_record(rec):
 
         date = day_of(ts)
         s = _slot(STATE["days"], date)
+        state.DIRTY = True
         model = rec.get("model") or "(unknown)"
         scope = rec.get("scope") or "main"
 
@@ -377,6 +379,7 @@ def apply_request(rec):
 
         date = day_of(ts)
         s = _slot(STATE["days"], date)
+        state.DIRTY = True
         scope = rec.get("scope") or "main"
 
         # 兼容旧存档缺键：一律用 .get(k, 0) + v 防御累加
@@ -454,6 +457,7 @@ def apply_turn_end(rec):
 
         date = day_of(ts)
         s = _slot(STATE["days"], date)
+        state.DIRTY = True
 
         # 外部数据源（zcode/dsh）：失败只记 by_source 槽，不进顶层 requests/fails
         # （顶部守卫已保证 reason == "failed"）

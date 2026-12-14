@@ -379,7 +379,10 @@
 /* ---------- 提示 / 页脚 ---------- */
 .hint-bar { text-align: center; color: var(--muted); font-size: 11px; padding: 14px 0 4px; }
 .foot { display: flex; justify-content: space-between; flex-wrap: wrap; gap: 6px; color: var(--muted); font-size: 11px; padding: 10px 0 0; border-top: 1px solid var(--line); margin-top: 10px; }
-.errstrip { background: var(--err-soft); border: 1px solid var(--err-line); color: var(--err); border-radius: 8px; padding: 10px 14px; margin-bottom: 14px; font-size: 11.5px; white-space: pre-wrap; }
+.errstrip { background: var(--err-soft); border: 1px solid var(--err-line); color: var(--err); border-radius: 8px; padding: 10px 14px; margin-bottom: 14px; font-size: 11.5px; white-space: pre-wrap; display: flex; align-items: flex-start; gap: 10px; }
+.errstrip-msg { flex: 1 1 auto; min-width: 0; }
+.errstrip-close { flex: 0 0 auto; background: none; border: none; color: var(--err); font-size: 14px; line-height: 1; padding: 2px 4px; cursor: pointer; opacity: .6; border-radius: 4px; }
+.errstrip-close:hover { opacity: 1; background: var(--err-line); }
 
 /* ---------- 弹窗 ---------- */
 .overlay { position: fixed; inset: 0; background: var(--overlay-bg); display: flex; align-items: center; justify-content: center; z-index: 50; }

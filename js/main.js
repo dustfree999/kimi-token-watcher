@@ -214,7 +214,11 @@ document.addEventListener("DOMContentLoaded", () => {
     dirBtn.addEventListener("click", async () => {
       const orig = dirBtn.textContent;
       try {
-        const resp = await fetch("/api/open?source=" + encodeURIComponent(sourceFilter), { cache: "no-store" });
+        const resp = await fetch("/api/open?source=" + encodeURIComponent(sourceFilter), {
+          method: "POST",
+          headers: { "X-Kimi-Watcher": "1" },
+          cache: "no-store",
+        });
         const j = await resp.json();
         dirBtn.textContent = j.ok ? "已打开" : "无法打开";
       } catch (e) {

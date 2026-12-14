@@ -528,14 +528,43 @@ function renderStatus(data) {
   const gf = el("gs-files");
   if (gf) gf.textContent = (data.tracked_files || 0) + " 个日志文件";
   el("last-refresh").textContent = "更新于 " + new Date().toLocaleTimeString("zh-CN", { hour12: false });
+  renderErrStrip(data.errors || []);
+}
+/** 采集告警横幅：带关闭按钮。关闭后按内容签名记住（localStorage），同一批
+ * 告警在刷新/轮询中不再重现；新告警（内容变化，签名不同）仍会弹出。
+ * 服务端已过滤 >24h 的过期告警（见 state.active_errors），这里只管展示与关闭。 */
+const ERRSTRIP_DISMISS_KEY = "kimi_errstrip_dismissed";
+function errSignature(errors) {
+  // 签名只取消息部分（剥时间戳前 17 字符）：同内容重复告警刷新时间戳后不视为新告警
+  return errors.map(e => e.length > 19 && e[0] === "[" ? e.slice(19) : e).join("\n");
+}
+function renderErrStrip(errors) {
   let old = document.querySelector(".errstrip");
   if (old) old.remove();
-  if (data.errors && data.errors.length) {
-    const div = document.createElement("div");
-    div.className = "errstrip";
-    div.textContent = "采集告警：\n" + data.errors.join("\n");
-    document.querySelector("main").prepend(div);
-  }
+  if (!errors.length) return;
+  const sig = errSignature(errors);
+  let dismissed = null;
+  try { dismissed = JSON.parse(localStorage.getItem(ERRSTRIP_DISMISS_KEY)); } catch (e) {}
+  if (dismissed && dismissed.sig === sig) return; // 用户已关闭同一批告警
+  const div = document.createElement("div");
+  div.className = "errstrip";
+  const span = document.createElement("span");
+  span.className = "errstrip-msg";
+  span.textContent = "采集告警：\n" + errors.join("\n");
+  const btn = document.createElement("button");
+  btn.className = "errstrip-close";
+  btn.type = "button";
+  btn.title = "关闭告警（新告警仍会显示）";
+  btn.setAttribute("aria-label", "关闭采集告警");
+  btn.textContent = "×";
+  btn.addEventListener("click", () => {
+    div.remove();
+    try {
+      localStorage.setItem(ERRSTRIP_DISMISS_KEY, JSON.stringify({ sig, at: Date.now() }));
+    } catch (e) {}
+  });
+  div.append(span, btn);
+  document.querySelector("main").prepend(div);
 }
 /** 打开定价弹窗（顶栏按钮） */
 function openPriceModal() {

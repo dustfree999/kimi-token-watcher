@@ -1,4 +1,7 @@
-"""dsh 采集器：解析 ~/.dsh/sessions/**/session.jsonl.zstd（zstd 压缩的 JSONL）。
+"""dsh 采集器：解析 ~/.dsh/sessions/**/session*.jsonl.zstd（zstd 压缩的 JSONL）。
+
+文件名宽松匹配 session*.jsonl.zstd：兼容旧版 session.jsonl.zstd 与
+dsh v4 的 session.v4.jsonl.zstd（2026-10 起 dsh 升级为 v4 命名）。
 
 与 kimi 主采集器完全隔离：dsh 记录带 source="dsh"，聚合层只把它们
 写进 days[date].by_source.dsh 槽，不碰顶层 kimi 总量。
@@ -51,7 +54,7 @@ def _fix_title(s):
     for enc in ("gbk", "utf-8"):
         try:
             fixed = raw.decode(enc)
-            if fixed and not any("\ufffd" in fixed):
+            if fixed and "\ufffd" not in fixed:
                 return fixed[:80]
         except (UnicodeDecodeError, UnicodeEncodeError):
             continue
@@ -93,7 +96,9 @@ def _read_lines(path):
 def _iter_session_files():
     if not os.path.isdir(DSH_DIR):
         return
-    for path in glob.glob(os.path.join(DSH_DIR, "**", "session.jsonl.zstd"), recursive=True):
+    # dsh 升级到 v4 后文件名为 session.v4.jsonl.zstd，旧版为 session.jsonl.zstd；
+    # 用 session*.jsonl.zstd 宽松匹配，两代命名都能采集。
+    for path in glob.glob(os.path.join(DSH_DIR, "**", "session*.jsonl.zstd"), recursive=True):
         try:
             st = os.stat(path)
         except OSError:
@@ -270,10 +275,11 @@ def scan_once():
         STATE["ext_state"]["dsh_files"] = new_marks
         if _title_cache:
             STATE["session_meta"].update(_title_cache)
+        state.DIRTY = True
 
     # 首次发现历史文件时立即固化水位，防止丢失后重复全量
     if not file_marks and new_marks:
-        state.save_state()
+        state.save_state(force=True)
 
 
 def backfill_recent(cutoff_ms):
@@ -351,16 +357,10 @@ def backfill_recent(cutoff_ms):
 
 
 def collector_loop():
-    i = 0
+    """后台采集循环：只负责增量采集并置脏标记，周期性落库统一由主采集循环执行。"""
     while True:
         try:
             scan_once()
         except Exception:
             state.add_error("dsh 采集循环异常: " + traceback.format_exc(limit=2))
-        i += 1
-        if i % 15 == 0:
-            try:
-                state.save_state()
-            except Exception:
-                pass
         time.sleep(POLL_INTERVAL)

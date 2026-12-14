@@ -3,6 +3,9 @@ __pycache__/
 data.db
 data.db-wal
 data.db-shm
+data.db.*
+*.db.backup*
+*.db.bak
 data.json
 data.json.migrated-*.bak
 data.json.corrupt-*.bak

@@ -27,6 +27,7 @@ PRAGMA synchronous=NORMAL；save_state 在锁内单事务全量同步。
     server.py    入口 + HTTP 服务
 """
 
+import contextlib
 import datetime
 import json
 import os
@@ -86,6 +87,10 @@ FAILS_LIMIT = 1000   # 失败回合缓冲：失败量远小于调用量，1000 �
 # 保证各模块持有同一对象（布尔值需以模块属性方式共享，而非重新赋值局部名）。
 TRUNCATED_FLAG = False
 
+# 状态脏标记：任何聚合计数、水位、事件流、元数据或告警变更时置 True；
+# 周期性保存（save_state(force=False)）在无变更时直接跳过，避免空闲期空写 SQLite。
+DIRTY = False
+
 # 历史失败回合回补标记：旧库升级到新版后，各 wire 的读取偏移已在末尾，
 # 增量扫描永远不会重读历史 turn.ended(failed)。首次启动时全量回扫一次，
 # 完成后置位并随 meta 持久化（键 turn_backfill_done），后续启动跳过。
@@ -105,7 +110,12 @@ SEEN_RETENTION_MS = 30 * 24 * 3600 * 1000
 
 # 外部源（zcode/dsh）指纹不携带时间戳，按来源分桶、每来源最多保留 EXT_FP_KEEP 条
 # （裁剪逻辑见 prune_seen / _trim_ext_bucket）。
-EXT_FP_KEEP = 5000
+# 不变量：EXT_FP_KEEP 必须大于外部源表/文件的最大行数——collector_zcode 的水位
+# 守卫在检测到行被清理（max_rowid 回退）时会整表重放，重放完全依赖指纹去重；
+# 保留量小于表行数时，被裁剪指纹的行会被重复计数（2026-09-10 事故：zcode 表
+# 8.3k 行 > 旧保留量 5000，周期性重放 30 天虚增 ~2000 亿 tokens）。50k 约为
+# 当前 zcode 表（清理后 ~8k 行）的 6 倍余量；zcode 单日真实增量 ~1.2k 行。
+EXT_FP_KEEP = 50000
 
 # 老记录回放阈值：记录的 ts 距当前处理时刻超过该时长时，仅查全局兜底集合去重
 SEEN_OLD_THRESHOLD_MS = 10 * 60 * 1000
@@ -348,7 +358,10 @@ def load_state():
                     meta[key] = None
             # meta 杂项组装回 STATE（boot_replay 未覆盖的字段在此恢复）；
             # tracked_files 同时作为 9 元组首元素返回。
-            # 迁移期间 add_error 已追加的告警需保留，与存档中的 scan_errors 合并。
+            # 迁移期间 add_error 已追加的告警需保留，与存档中的 scan_errors 合并；
+            # 旧格式（无时间戳，2026-09-12 修复前的存档）与已过期条目一并丢弃，
+            # 避免历史上的瞬时故障横幅每次重启复活（2026-09-12 事故）。
+            now = time.time()
             saved_errors = list(STATE["scan_errors"])
             STATE["tracked_files"] = meta.get("tracked_files") or {}
             STATE["session_meta"] = meta.get("session_meta") or {}
@@ -361,92 +374,172 @@ def load_state():
             STATE["recent_seq"] = int(meta.get("recent_seq") or 0)
             STATE["last_scan_time"] = float(meta.get("last_scan_time") or 0)
             STATE["ext_state"] = meta.get("ext_state") or {}
-            STATE["scan_errors"] = (saved_errors + (meta.get("scan_errors") or []))[-10:]
+            STATE["scan_errors"] = [
+                e for e in (saved_errors + (meta.get("scan_errors") or []))[-10:]
+                if e.startswith("[") and not _is_error_stale(e, now)
+            ]
             return (STATE["tracked_files"], days, seen_usage, seen_req,
                     seen_usage_g, seen_req_g, seen_turn, seen_turn_g, recent)
     except Exception:
         return {}, {}, set(), set(), set(), set(), set(), set(), []
 
 
-def save_state():
+def save_state(force=True):
     """全量同步 STATE / SEEN_* 到 SQLite（单事务，with conn 自动提交/回滚）。
+    force=False 时仅在 DIRTY 为 True 时写盘，避免空闲期反复全表重写。
     内存为唯一事实来源：days/recent/seen 每次先清空再重写，天然完成裁剪；
     meta 按键覆盖。整个同步（含连接与事务）在锁内完成，避免读到采集线程的
-    并发中间态。SQLite 事务本身原子，无需 tmp+os.replace。"""
-    try:
-        with LOCK:
-            with sqlite3.connect(DB_FILE) as conn:
-                conn.execute("PRAGMA journal_mode=WAL")
-                conn.execute("PRAGMA synchronous=NORMAL")
-                _init_db(conn)
-                with conn:
-                    tables = (
-                        ("seen_usage", SEEN_USAGE,
-                         "INSERT OR REPLACE INTO seen_usage "
-                         "(ts, src, model, i, o, c, cc) VALUES (?,?,?,?,?,?,?)"),
-                        ("seen_req", SEEN_REQ,
-                         "INSERT OR REPLACE INTO seen_req "
-                         "(ts, src, model, turnStep) VALUES (?,?,?,?)"),
-                        ("seen_usage_g", SEEN_USAGE_G,
-                         "INSERT OR REPLACE INTO seen_usage_g "
-                         "(ts, model, i, o, c, cc) VALUES (?,?,?,?,?,?)"),
-                        ("seen_req_g", SEEN_REQ_G,
-                         "INSERT OR REPLACE INTO seen_req_g "
-                         "(ts, model) VALUES (?,?)"),
-                        ("seen_turn", SEEN_TURN,
-                         "INSERT OR REPLACE INTO seen_turn "
-                         "(ts, src, turnId) VALUES (?,?,?)"),
-                        ("seen_turn_g", SEEN_TURN_G,
-                         "INSERT OR REPLACE INTO seen_turn_g "
-                         "(ts, turnId) VALUES (?,?)"),
-                    )
-                    for name, source, sql in tables:
-                        conn.execute(f"DELETE FROM {name}")
-                        if source:
-                            conn.executemany(sql, list(source))
-                    conn.execute("DELETE FROM days")
-                    conn.executemany(
-                        "INSERT OR REPLACE INTO days (date, data) VALUES (?, ?)",
-                        [(date, json.dumps(day))
-                         for date, day in STATE["days"].items()])
-                    conn.execute("DELETE FROM recent")
-                    conn.executemany(
-                        "INSERT OR REPLACE INTO recent (eventId, time, date, hour, model, "
-                        "session, scope, input, cached, output, total, input_text, output_text, "
-                        "kind, err_code, err_msg, source) "
-                        "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
-                        [(r.get("eventId"), r.get("time"), r.get("date"), r.get("hour"),
-                          r.get("model"), r.get("session"), r.get("scope"),
-                          r.get("input"), r.get("cached"), r.get("output"), r.get("total"),
-                          r.get("input_text") or "", r.get("output_text") or "",
-                          r.get("kind") or "usage", r.get("err_code") or "",
-                          r.get("err_msg") or "", r.get("source") or "kimi")
-                         for r in STATE["recent"]])
-                    meta = {
-                        "tracked_files": STATE["tracked_files"],
-                        "session_meta": STATE["session_meta"],
-                        "last_text": STATE["last_text"],
-                        "last_model": STATE["last_model"],
-                        "fails": STATE["fails"],
-                        "turn_backfill_done": bool(TURN_BACKFILL_DONE),
-                        "recent_backfill_done": bool(RECENT_BACKFILL_DONE),
-                        "ext_text_backfill_done": bool(EXT_TEXT_BACKFILL_DONE),
-                        "recent_seq": str(STATE["recent_seq"]),
-                        "last_scan_time": str(STATE["last_scan_time"]),
-                        "ext_state": STATE["ext_state"],
-                        "scan_errors": STATE["scan_errors"],
-                    }
-                    for key, value in meta.items():
-                        conn.execute("INSERT OR REPLACE INTO meta (key, value) VALUES (?, ?)",
-                                     (key, json.dumps(value)))
-    except Exception as e:
-        add_error(f"save: {e}")
+    并发中间态。SQLite 事务本身原子，无需 tmp+os.replace。
+    失败重试 3 次（1s/5s 退避），以度过系统级内存紧张的瞬时窗口（本机曾出现
+    训练等大型进程挤爆虚拟内存，导致 save 分配失败报 MemoryError）；3 次仍
+    失败才记录告警，MemoryError 附中文说明（数据在内存中未丢失，下轮自动重试）。"""
+    global DIRTY
+    for attempt, backoff in ((1, 1), (2, 5), (3, 0)):
+        try:
+            with LOCK:
+                if not force and not DIRTY:
+                    return False
+                with contextlib.closing(sqlite3.connect(DB_FILE)) as conn:
+                    conn.execute("PRAGMA journal_mode=WAL")
+                    conn.execute("PRAGMA synchronous=NORMAL")
+                    _init_db(conn)
+                    with conn:
+                        tables = (
+                            ("seen_usage", SEEN_USAGE,
+                             "INSERT OR REPLACE INTO seen_usage "
+                             "(ts, src, model, i, o, c, cc) VALUES (?,?,?,?,?,?,?)"),
+                            ("seen_req", SEEN_REQ,
+                             "INSERT OR REPLACE INTO seen_req "
+                             "(ts, src, model, turnStep) VALUES (?,?,?,?)"),
+                            ("seen_usage_g", SEEN_USAGE_G,
+                             "INSERT OR REPLACE INTO seen_usage_g "
+                             "(ts, model, i, o, c, cc) VALUES (?,?,?,?,?,?)"),
+                            ("seen_req_g", SEEN_REQ_G,
+                             "INSERT OR REPLACE INTO seen_req_g "
+                             "(ts, model) VALUES (?,?)"),
+                            ("seen_turn", SEEN_TURN,
+                             "INSERT OR REPLACE INTO seen_turn "
+                             "(ts, src, turnId) VALUES (?,?,?)"),
+                            ("seen_turn_g", SEEN_TURN_G,
+                             "INSERT OR REPLACE INTO seen_turn_g "
+                             "(ts, turnId) VALUES (?,?)"),
+                        )
+                        for name, source, sql in tables:
+                            conn.execute(f"DELETE FROM {name}")
+                            if source:
+                                conn.executemany(sql, list(source))
+                        conn.execute("DELETE FROM days")
+                        conn.executemany(
+                            "INSERT OR REPLACE INTO days (date, data) VALUES (?, ?)",
+                            [(date, json.dumps(day))
+                             for date, day in STATE["days"].items()])
+                        conn.execute("DELETE FROM recent")
+                        conn.executemany(
+                            "INSERT OR REPLACE INTO recent (eventId, time, date, hour, model, "
+                            "session, scope, input, cached, output, total, input_text, output_text, "
+                            "kind, err_code, err_msg, source) "
+                            "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                            [(r.get("eventId"), r.get("time"), r.get("date"), r.get("hour"),
+                              r.get("model"), r.get("session"), r.get("scope"),
+                              r.get("input"), r.get("cached"), r.get("output"), r.get("total"),
+                              r.get("input_text") or "", r.get("output_text") or "",
+                              r.get("kind") or "usage", r.get("err_code") or "",
+                              r.get("err_msg") or "", r.get("source") or "kimi")
+                             for r in STATE["recent"]])
+                        meta = {
+                            "tracked_files": STATE["tracked_files"],
+                            "session_meta": STATE["session_meta"],
+                            "last_text": STATE["last_text"],
+                            "last_model": STATE["last_model"],
+                            "fails": STATE["fails"],
+                            "turn_backfill_done": bool(TURN_BACKFILL_DONE),
+                            "recent_backfill_done": bool(RECENT_BACKFILL_DONE),
+                            "ext_text_backfill_done": bool(EXT_TEXT_BACKFILL_DONE),
+                            "recent_seq": str(STATE["recent_seq"]),
+                            "last_scan_time": str(STATE["last_scan_time"]),
+                            "ext_state": STATE["ext_state"],
+                            "scan_errors": STATE["scan_errors"],
+                        }
+                        for key, value in meta.items():
+                            conn.execute("INSERT OR REPLACE INTO meta (key, value) VALUES (?, ?)",
+                                         (key, json.dumps(value)))
+                DIRTY = False
+            return True
+        except Exception as e:
+            if attempt == 3:
+                if isinstance(e, MemoryError):
+                    add_error("save: MemoryError（系统虚拟内存不足，多为其他大型进程"
+                              "（训练/浏览器等）挤压所致；内存聚合数据未丢失，"
+                              "下一轮保存自动重试）")
+                else:
+                    add_error(f"save: {e!r}")
+            else:
+                time.sleep(backoff)
 
 
 def add_error(msg):
-    """线程安全地追加一条采集告警。"""
+    """线程安全地追加一条采集告警。一律补 [YYYY-MM-DD HH:MM] 本地时间戳——调用方
+    消息自带的 [zcode]/[oai] 等来源前缀不是时间戳（2026-09-12 事故：带来源前缀的
+    消息被误判为已盖章，存库无时间戳导致告警永不过期、重启复活且无法关闭）；
+    消息为空时忽略；同内容（剥时间戳后）只保留最新一条，避免同一错误每轮扫描
+    刷屏；>24h 的旧告警自动过期（见 _is_error_stale）。"""
+    msg = (msg or "").strip()
+    if not msg:
+        return
+    now = time.time()
+    entry = f"[{time.strftime('%Y-%m-%d %H:%M')}] {msg}"
+    if msg.startswith("[") and len(msg) >= 19:
+        try:
+            time.strptime(msg[1:17], "%Y-%m-%d %H:%M")
+            if msg[17:19] == "] ":
+                entry = msg  # 已带可解析时间戳（如存档回灌），不重复盖章
+        except ValueError:
+            pass
+    global DIRTY
     with LOCK:
-        STATE["scan_errors"] = (STATE["scan_errors"] + [msg])[-10:]
+        errors = STATE["scan_errors"]
+        # 顺手清掉过期条目；同内容旧条目移除（新条目追加在末尾，相当于刷新时间戳）
+        key = _error_message(entry)
+        STATE["scan_errors"] = (
+            [e for e in errors if not _is_error_stale(e, now)
+             and _error_message(e) != key] + [entry]
+        )[-10:]
+        DIRTY = True
+
+
+def _error_message(entry):
+    """取告警条目的消息部分：剥掉 "[YYYY-MM-DD HH:MM] " 时间戳前缀（前 16 字符
+    可解析为时间才算时间戳），其余原样返回（同内容去重的比较键）。"""
+    if entry.startswith("[") and len(entry) >= 19:
+        try:
+            time.strptime(entry[1:17], "%Y-%m-%d %H:%M")
+            return entry[19:]
+        except ValueError:
+            pass
+    return entry
+
+
+def _is_error_stale(entry, now):
+    """带 [YYYY-MM-DD HH:MM] 前缀的告警超过 24 小时即过期（消息为空的空壳条目
+    同样视为过期）；旧格式（无时间戳前缀，2026-09-12 修复前的存档）无法判断
+    时龄，一律视为过期——它们只会滞留为无法关闭的常驻横幅。"""
+    if entry.startswith("[") and len(entry) >= 19:
+        try:
+            ts = time.mktime(time.strptime(entry[1:17], "%Y-%m-%d %H:%M"))
+            return (now - ts) > 24 * 3600 or not entry[19:].strip()
+        except ValueError:
+            return True
+    return True
+
+
+def active_errors():
+    """当前应展示的采集告警（过滤已过期条目）。读取层兜底：add_error 只在新
+    告警到达时才清理旧条目，长时间无新告警时过期条目会一直滞留内存与存档；
+    server 每次构建响应都应经此取数。注意：已持有 LOCK 的调用方需内联同样
+    的过滤（threading.Lock 不可重入），不得直接调用本函数。"""
+    now = time.time()
+    with LOCK:
+        return [e for e in STATE["scan_errors"] if not _is_error_stale(e, now)]
 
 
 def _ext_fp_key(fp):
@@ -490,6 +583,7 @@ def prune_seen(force=False):
             cutoff = now - SEEN_RETENTION_MS
 
             def _trim(seenset):
+                before = len(seenset)
                 keep = []
                 ext_buckets = {}
                 for fp in seenset:
@@ -502,10 +596,16 @@ def prune_seen(force=False):
                 for bucket_fps in ext_buckets.values():
                     keep.extend(_trim_ext_bucket(bucket_fps))
                 seenset.intersection_update(keep)
+                return len(seenset) != before
 
-            _trim(SEEN_USAGE)
-            _trim(SEEN_REQ)
-            _trim(SEEN_USAGE_G)
-            _trim(SEEN_REQ_G)
-            _trim(SEEN_TURN)
-            _trim(SEEN_TURN_G)
+            changed = any((
+                _trim(SEEN_USAGE),
+                _trim(SEEN_REQ),
+                _trim(SEEN_USAGE_G),
+                _trim(SEEN_REQ_G),
+                _trim(SEEN_TURN),
+                _trim(SEEN_TURN_G),
+            ))
+            if changed:
+                global DIRTY
+                DIRTY = True
