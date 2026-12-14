@@ -84,7 +84,8 @@ if items:
           all(i["source"] == "oaicopilot" for i in items))
     check("backfill 时间戳解析正确",
           items[0]["time"] == int(__import__("datetime").datetime(
-              2026, 8, 22, 16, 0, 0).timestamp() * 1000), f"got {items[0]['time']}")
+              2026, 8, 22, 8, 0, 0, tzinfo=__import__("datetime").timezone.utc).timestamp() * 1000),
+          f"got {items[0]['time']}")
 
 # ---- 第 2 轮扫描：追加新行 -> 实时事件 ----
 live_line = LINE_TPL % ("2026-08-22T09:30:00.000Z", "usage.report",
@@ -125,7 +126,8 @@ check("水位随 meta 持久化", saved_marks.get(log_path) == state.STATE["ext_
 
 # ---- _ts_to_ms 边界 ----
 check("_ts_to_ms Z 后缀", collector_oai._ts_to_ms("2026-08-22T08:45:13.521Z") ==
-      int(__import__("datetime").datetime(2026, 8, 22, 16, 45, 13, 521000).timestamp() * 1000))
+      int(__import__("datetime").datetime(
+          2026, 8, 22, 8, 45, 13, 521000, tzinfo=__import__("datetime").timezone.utc).timestamp() * 1000))
 check("_ts_to_ms 7 位小数防御", isinstance(
     collector_oai._ts_to_ms("2026-08-22T08:45:13.5214567Z"), int))
 check("_ts_to_ms 坏值兜底", isinstance(collector_oai._ts_to_ms("garbage"), int))

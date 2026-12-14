@@ -1,5 +1,11 @@
 # Kimi Code Token 监控
 
+[![CI](https://github.com/dustfree999/kimi-token-watcher/actions/workflows/ci.yml/badge.svg)](https://github.com/dustfree999/kimi-token-watcher/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/github/v/release/dustfree999/kimi-token-watcher)](https://github.com/dustfree999/kimi-token-watcher/releases)
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
+
+**简体中文** | [English](README.en.md)
+
 > **非官方社区项目**：本项目与 Moonshot AI / Kimi 官方无任何关联，数据仅存储在本地，不会上传任何内容。
 
 Kimi Code CLI 的本地 Token 用量监控面板。Python 后台扫描 `~/.kimi-code/sessions` 下的 `wire.jsonl` 日志，增量解析 `usage.record` / `llm.request` / `turn.ended` 事件并聚合统计，通过本地 HTTP 服务 + 原生 JS 仪表盘实时展示。

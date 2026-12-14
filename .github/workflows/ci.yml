@@ -1,0 +1,52 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  verify:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Python syntax check
+        shell: bash
+        run: python -B -X utf8 -m py_compile *.py tests/*.py
+
+      - name: JavaScript syntax check
+        shell: bash
+        run: |
+          for f in js/*.js; do
+            node --check "$f"
+          done
+
+      - name: Run Python regression tests
+        shell: bash
+        run: |
+          python -B -X utf8 tests/verify_fixes.py
+          python -B -X utf8 tests/verify_oai.py
+          python -B -X utf8 tests/verify_error_lifecycle.py
+          python -B -X utf8 tests/verify_zcode_replay.py
+          python -B -X utf8 tests/verify_stability.py
+
+      - name: Run pricing catalog regression tests
+        shell: bash
+        run: node tests/verify_pricing.mjs
